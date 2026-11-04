@@ -1521,7 +1521,7 @@ def clock(seconds: float) -> str:
     return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
 
 
-async def probe_duration(path: Path) -> float:
+async def probe_duration(path: Path | str) -> float:
     code, output = await run_quiet(
         "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path), timeout=60
     )
@@ -1562,7 +1562,7 @@ class Clip:
     duration: float
 
 
-async def cut_clips(source: Path, trim: Trim, folder: Path) -> list[Clip]:
+async def cut_clips(source: Path | str, trim: Trim, folder: Path) -> list[Clip]:
     duration = await probe_duration(source)
     if duration <= 0:
         raise TrimError("trim_failed")
@@ -1621,6 +1621,96 @@ async def send_clips(chat_id: int, clips: list[Clip], *, gif: bool, caption: str
         bump_stat("trims")
 
 
+# ── Reading Telegram videos in place ───────────────────────────────────────────
+# Cutting a video from the chat used to download all of it first: minutes for a big one. Instead a
+# small local web server hands ffmpeg the video straight from Telegram, so only what ffmpeg reads
+# (the video's index and the stretch being cut) is fetched, in several parts at once.
+STREAM_PART = 512 * 1024  # Telegram's largest request
+STREAM_LANES = 4  # parts fetched at the same time
+STREAMS: dict[str, Any] = {}  # token -> Telegram document
+STREAM_SERVER: list[asyncio.Server] = []
+HTTP_RANGE = re.compile(r"bytes=(\d*)-(\d*)")
+
+
+async def stream_range(writer: asyncio.StreamWriter, document: Any, start: int, end: int) -> None:
+    """Writes bytes start..end of a Telegram file. Lane k fetches every STREAM_LANES-th part."""
+    first = start - start % STREAM_PART
+    lanes = [
+        bot.iter_download(document, offset=first + lane * STREAM_PART, stride=STREAM_LANES * STREAM_PART, request_size=STREAM_PART, file_size=document.size)
+        for lane in range(STREAM_LANES)
+    ]
+    ahead = [asyncio.ensure_future(anext(lane, b"")) for lane in lanes]
+    try:
+        position = first
+        while position <= end:
+            lane = (position - first) // STREAM_PART % STREAM_LANES
+            chunk = await ahead[lane]
+            if not chunk:
+                break
+            ahead[lane] = asyncio.ensure_future(anext(lanes[lane], b""))
+            writer.write(chunk[max(0, start - position) : end - position + 1])
+            await writer.drain()
+            position += len(chunk)
+    finally:
+        for task in ahead:
+            task.cancel()
+        await asyncio.gather(*ahead, return_exceptions=True)
+        for lane in lanes:
+            with contextlib.suppress(Exception):
+                await lane.close()
+
+
+async def serve_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+        head = (await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 30)).decode("latin-1").split("\r\n")
+        method, path, _ = head[0].split(" ", 2)
+        headers = {name.strip().lower(): value.strip() for name, _, value in (line.partition(":") for line in head[1:] if line)}
+        document = STREAMS.get(path.lstrip("/"))
+        if document is None:
+            writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            return
+        size = document.size
+        start, end = 0, size - 1
+        if match := HTTP_RANGE.fullmatch(headers.get("range", "")):
+            if match[1]:
+                start, end = int(match[1]), int(match[2]) if match[2] else size - 1
+            elif match[2]:
+                start = max(0, size - int(match[2]))
+        end = min(end, size - 1)
+        if start > end:
+            writer.write(f"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
+            return
+        status = "206 Partial Content" if match else "200 OK"
+        writer.write(
+            f"HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\n"
+            f"Content-Length: {end - start + 1}\r\nContent-Range: bytes {start}-{end}/{size}\r\nConnection: close\r\n\r\n".encode()
+        )
+        if method != "HEAD":
+            await stream_range(writer, document, start, end)
+    except (ConnectionError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError, ValueError):
+        pass  # ffmpeg hangs up as soon as it has what it needs
+    except Exception:
+        logger.warning("Streaming a video to ffmpeg failed", exc_info=True)
+    finally:
+        with contextlib.suppress(Exception):
+            writer.close()
+            await writer.wait_closed()
+
+
+@contextlib.asynccontextmanager
+async def telegram_stream(document: Any):
+    """A local URL for a Telegram video, valid inside the block. Only this machine can reach it."""
+    if not STREAM_SERVER:
+        STREAM_SERVER.append(await asyncio.start_server(serve_stream, "127.0.0.1", 0))
+    port = STREAM_SERVER[0].sockets[0].getsockname()[1]
+    token = secrets.token_hex(12)
+    STREAMS[token] = document
+    try:
+        yield f"http://127.0.0.1:{port}/{token}"
+    finally:
+        STREAMS.pop(token, None)
+
+
 async def send_trim(event, video_message, trim: Trim) -> None:
     """Cuts a video someone replied to and sends the pieces back."""
     chat_id = event.chat_id
@@ -1632,10 +1722,20 @@ async def send_trim(event, video_message, trim: Trim) -> None:
     try:
         with workdir() as tmp:
             async with download_slot(DOWNLOADS), bot.action(chat_id, "video"):
-                source = Path(await video_message.download_media(file=str(Path(tmp) / "source")))
-                clips = await cut_clips(source, trim, Path(tmp))
+                started = time.monotonic()
+                try:
+                    async with telegram_stream(video_message.document) as url:
+                        clips = await cut_clips(url, trim, Path(tmp))
+                except TrimError as exc:
+                    if exc.key != "trim_failed":
+                        raise
+                    # Some files can't be read in place; the whole download still works.
+                    logger.warning("Cutting in place failed in chat %s; downloading the whole video", chat_id)
+                    source = Path(await video_message.download_media(file=str(Path(tmp) / "source")))
+                    clips = await cut_clips(source, trim, Path(tmp))
+                cut = time.monotonic()
                 await send_clips(chat_id, clips, gif=trim.gif, caption=None, reply_to=reply_to)
-        log_message(chat_id, "sent clips", f"{len(clips)} piece(s){' as gif' if trim.gif else ''}")
+        log_message(chat_id, "sent clips", f"{len(clips)} piece(s){' as gif' if trim.gif else ''}, cut {cut - started:.1f}s, sent {time.monotonic() - cut:.1f}s")
     except TrimError as exc:
         await safe_send(chat_id, exc.text(), reply_to=reply_to)
     except Exception:
