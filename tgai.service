@@ -1,0 +1,18 @@
+[Unit]
+Description=Toby Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__DIR__
+ExecStart=__DIR__/venv/bin/python __DIR__/tgai.py
+Restart=always
+RestartSec=5
+# yt-dlp breaks when Instagram changes things; update it on every start.
+ExecStartPre=-__DIR__/venv/bin/python -m pip install -q -U "yt-dlp[default,curl-cffi]" deno
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

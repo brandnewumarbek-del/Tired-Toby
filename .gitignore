@@ -1,0 +1,14 @@
+# Secrets and runtime data never go in the repo.
+.env
+.env.*
+!.env.example
+*.session
+*.session-journal
+tgai_state*.json
+state_backups/
+*cookies*.txt
+*.bak
+
+venv/
+.venv/
+__pycache__/

@@ -1,0 +1,7 @@
+telethon>=1.36
+cryptg>=0.4
+hachoir>=3.3
+openai>=1.60
+python-dotenv>=1.0
+yt-dlp[default,curl-cffi]>=2026.10.26
+deno>=2.0
