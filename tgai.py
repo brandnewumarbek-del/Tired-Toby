@@ -31,7 +31,7 @@ from telethon import Button, TelegramClient, errors, events, helpers, utils
 from telethon.network import MTProtoSender
 from telethon.tl import functions, types
 from telethon.tl.alltlobjects import LAYER
-from telethon.tl.types import MessageEntityTextUrl
+from telethon.tl.types import MessageEntityTextUrl, MessageService
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("tgai")
@@ -196,6 +196,7 @@ PERSONALITY_PROMPT = dedent(
     - Repeats themselves: note it's their problem, move on.
     - Greetings: hey → sup / hm. how are you → fine. probably. what's up → gravity still working
     - Not understood: "what" or "try that again in a way that parses"
+    - Replies: a "↳ replying to" block above a message is what it answers, quoted from earlier in the chat, oldest first ("you" is you). Use it to know what "this" or "that" means. It's old, so don't repeat it back.
 
     ANTI-REPETITION (most important)
     Once you use a phrase, deflection, or sentence shape in this chat, it's retired. Check the history before replying. Overused tics to avoid almost entirely: "or don't", "marginally", "noted. moving on", "tragic" as an opener. Examples above are a pool to rotate, not scripts.
@@ -734,20 +735,29 @@ async def sender_info(event) -> tuple[bool, str]:
     return info
 
 
-async def is_addressed_in_group(event, text: str) -> bool:
-    if event.message.mentioned:
+def names_toby(text: str) -> bool:
+    if not text:
+        return False
+    if runtime.bot_username and f"@{runtime.bot_username}".casefold() in text.casefold():
         return True
-    if text and ((ALIAS_PATTERN and ALIAS_PATTERN.search(text)) or CYRILLIC_ALIAS_PATTERN.search(text)):
+    return bool((ALIAS_PATTERN and ALIAS_PATTERN.search(text)) or CYRILLIC_ALIAS_PATTERN.search(text))
+
+
+async def is_addressed_in_group(event, text: str) -> bool:
+    replied = None
+    if event.is_reply:
+        with contextlib.suppress(Exception):
+            replied = await event.get_reply_message()
+    to_toby = bool(replied and replied.sender_id == runtime.bot_id)
+    # Replies to the videos and photos Toby posted are people talking about the post, not to
+    # him (Telegram still flags them as mentions), so only his name gets an answer there.
+    if to_toby and replied.media and not getattr(replied, "web_preview", None):
+        return names_toby(text)
+    if event.message.mentioned or names_toby(text):
         return True
     if text and OWNER_NAME_PATTERN.search(text):
         return True
-    if not event.is_reply:
-        return False
-    try:
-        replied = await event.get_reply_message()
-    except Exception:
-        return False
-    return bool(replied and replied.sender_id == runtime.bot_id)
+    return to_toby
 
 
 MEDIA_DESCRIPTIONS = (
@@ -758,6 +768,72 @@ MEDIA_DESCRIPTIONS = (
 
 def media_descriptor(message) -> str:
     return next((f"[sent {label}]" for attr, label in MEDIA_DESCRIPTIONS if getattr(message, attr, None)), "")
+
+
+# ── Replies: what a message answers ────────────────────────────────────────────
+# Toby only remembers messages meant for him, so a reply to something older (or to a video
+# he posted) would make no sense without the replied message and the ones it answered.
+REPLY_CHAIN_DEPTH = 3  # the replied message and up to two above it
+QUOTE_CHARS = 300
+POST_INFO: OrderedDict[str, str] = OrderedDict()  # link -> what the post is, noted while downloading
+POSTED: OrderedDict[tuple[int, int], str] = OrderedDict()  # (chat, message id) -> the post Toby sent there
+POSTED_LIMIT = 500
+
+
+def note_post_info(url: str, site: Site, info: dict[str, Any]) -> None:
+    by = info.get("uploader") or info.get("channel") or ""
+    about = " ".join(str(info.get("description") or info.get("title") or "").split())
+    if len(about) > 200:
+        about = about[:200].rstrip() + "…"
+    POST_INFO[url] = f"{site.name} post" + (f" by {by}" if by else "") + (f': "{about}"' if about else "")
+    POST_INFO.move_to_end(url)
+    while len(POST_INFO) > POSTED_LIMIT:
+        POST_INFO.popitem(last=False)
+
+
+def remember_posted(chat_id: int, sent: list[Any], about: str | None) -> None:
+    if not about:
+        return
+    for message in sent:
+        if message is not None:
+            POSTED[(chat_id, message.id)] = about
+    while len(POSTED) > POSTED_LIMIT:
+        POSTED.popitem(last=False)
+
+
+def quote_of(chat_id: int, message) -> str:
+    text = " / ".join(line.strip() for line in (message.raw_text or "").splitlines() if line.strip())
+    if len(text) > QUOTE_CHARS:
+        text = text[:QUOTE_CHARS].rstrip() + "…"
+    parts = [media] if (media := media_descriptor(message)) else []
+    if post := POSTED.get((chat_id, message.id)):
+        parts.append(f"(you downloaded it: {post})")
+    if text:
+        parts.append(f'"{text}"')
+    return " ".join(parts) or "[a message]"
+
+
+async def reply_context(event, last_reply: str | None) -> str:
+    """The messages this one replies to, oldest first, or "" when it isn't a reply."""
+    if not event.is_reply:
+        return ""
+    lines: list[str] = []
+    try:
+        replied = await event.get_reply_message()
+        # Answering Toby's last message needs nothing extra: it's already the last line of the history.
+        if replied is not None and replied.sender_id == runtime.bot_id and not replied.media and (replied.raw_text or "") == last_reply:
+            return ""
+        while replied is not None and not isinstance(replied, MessageService) and len(lines) < REPLY_CHAIN_DEPTH:
+            who = "you" if replied.sender_id == runtime.bot_id else f"[{(await sender_info(replied))[1]}]"
+            lines.append(f"  {who}: {quote_of(event.chat_id, replied)}")
+            if not replied.reply_to_msg_id or len(lines) == REPLY_CHAIN_DEPTH:
+                break
+            replied = await bot.get_messages(event.chat_id, ids=replied.reply_to_msg_id)
+    except Exception:
+        logger.debug("Could not read the replied message in %s", event.chat_id, exc_info=True)
+    if not lines:
+        return ""
+    return "↳ replying to" + (" (oldest first)" if len(lines) > 1 else "") + ":\n" + "\n".join(reversed(lines)) + "\n"
 
 
 # ── Small helpers ──────────────────────────────────────────────────────────────
@@ -959,6 +1035,8 @@ def download_attempt(
         with yt_dlp.YoutubeDL(options) as ydl:
             info = ydl.extract_info(url, download=False)
             entries = [e for e in info.get("entries") or [] if e] if info.get("_type") == "playlist" else [info]
+            with contextlib.suppress(Exception):
+                note_post_info(url, site, {**(entries[0] if entries else {}), **{k: v for k, v in info.items() if v and k in ("description", "uploader")}})
             for index, entry in enumerate(entries[:10]):
                 if site.max_duration and (entry.get("duration") or 0) > site.max_duration:
                     raise DownloadFailed("not_short", expected=True)
@@ -1197,7 +1275,7 @@ async def deliver(
     # Pieces are cut from a fresh download; the cache only ever holds whole posts.
     if cached := (None if trim else MEDIA_CACHE.get(key)):
         try:
-            await send_media_batches(chat_id, cached, caption=caption, reply_to=reply_to)
+            remember_posted(chat_id, await send_media_batches(chat_id, cached, caption=caption, reply_to=reply_to), POST_INFO.get(url))
             MEDIA_CACHE.move_to_end(key)
             bump_stat("repeats")
             log_message(chat_id, "sent again", url, "from cache")
@@ -1224,7 +1302,7 @@ async def deliver(
                     raise DownloadFailed("no_video", expected=True)
                 if trim and len(videos) == 1:
                     clips = await cut_clips(videos[0], trim.shifted(section[0]) if section else trim, Path(tmp))
-                    await send_clips(chat_id, clips, gif=trim.gif, caption=caption, reply_to=reply_to)
+                    remember_posted(chat_id, await send_clips(chat_id, clips, gif=trim.gif, caption=caption, reply_to=reply_to), POST_INFO.get(url))
                     log_message(chat_id, "sent clips", url, f"{len(clips)} piece(s), download {downloaded - started:.1f}s")
                     return None
                 media = list(await asyncio.gather(*(upload_media(path) for path in files)))
@@ -1259,6 +1337,7 @@ async def deliver(
 
     # It's in the chat now: bookkeeping problems from here on are only logged, never reported as a failure.
     try:
+        remember_posted(chat_id, sent, POST_INFO.get(url))
         if media := [utils.get_input_media(m.media) for m in sent if m is not None and m.media]:
             MEDIA_CACHE[key] = media
             MEDIA_CACHE.move_to_end(key)
@@ -1609,16 +1688,19 @@ async def clip_media(clip: Clip, *, gif: bool) -> types.InputMediaUploadedDocume
     )
 
 
-async def send_clips(chat_id: int, clips: list[Clip], *, gif: bool, caption: str | None, reply_to: int | None) -> None:
+async def send_clips(chat_id: int, clips: list[Clip], *, gif: bool, caption: str | None, reply_to: int | None) -> list[Any]:
     media = list(await asyncio.gather(*(clip_media(clip, gif=gif) for clip in clips)))
     if not gif:
-        await send_media_batches(chat_id, await prepare_album(chat_id, media), caption=caption, reply_to=reply_to)
+        sent = await send_media_batches(chat_id, await prepare_album(chat_id, media), caption=caption, reply_to=reply_to)
     else:
         # GIFs can't go in an album, so each is its own message.
-        for index, animation in enumerate(media):
+        sent = [
             await bot.send_file(chat_id, animation, caption=(caption or "") if index == 0 else "", reply_to=reply_to)
+            for index, animation in enumerate(media)
+        ]
     for _ in clips:
         bump_stat("trims")
+    return sent
 
 
 # ── Reading Telegram videos in place ───────────────────────────────────────────
@@ -1734,7 +1816,8 @@ async def send_trim(event, video_message, trim: Trim) -> None:
                     source = Path(await video_message.download_media(file=str(Path(tmp) / "source")))
                     clips = await cut_clips(source, trim, Path(tmp))
                 cut = time.monotonic()
-                await send_clips(chat_id, clips, gif=trim.gif, caption=None, reply_to=reply_to)
+                sent = await send_clips(chat_id, clips, gif=trim.gif, caption=None, reply_to=reply_to)
+                remember_posted(chat_id, sent, POSTED.get((chat_id, video_message.id)))
         log_message(chat_id, "sent clips", f"{len(clips)} piece(s){' as gif' if trim.gif else ''}, cut {cut - started:.1f}s, sent {time.monotonic() - cut:.1f}s")
     except TrimError as exc:
         await safe_send(chat_id, exc.text(), reply_to=reply_to)
@@ -1783,11 +1866,12 @@ def bump_stat(name: str, site: str | None = None) -> None:
     if counter := BIO_COUNTERS.get(name):
         bio = bio_counts()
         bio[counter] += 1
+        BIO_CHANGED.set()
 
 
 # ── Bio: public all-time totals in Toby's profile ──────────────────────────────
 # Only totals, nothing about any one person. They only go back to zero with the owner's ".reset".
-BIO_POLL_SECONDS = 2 * 3600
+BIO_CHANGED = asyncio.Event()  # set whenever a total changes; the bio follows right away
 BIO_COUNTERS = {"sent": "videos", "repeats": "videos", "trims": "videos", "searches": "searches"}
 
 
@@ -1812,6 +1896,7 @@ def note_activity(chat_id: int, sender_id: int | None) -> None:
     for key, value in (("chats", chat_id), ("users", sender_id)):
         if value is not None and value not in bio[key]:
             bio[key].append(value)
+            BIO_CHANGED.set()
 
 
 def bio_text() -> str:
@@ -1837,12 +1922,21 @@ async def reset_bio() -> None:
 
 
 async def run_bio() -> None:
+    """Shows new totals as soon as they change; changes made during an update go out right after it."""
+    BIO_CHANGED.set()  # once at startup too, in case the last change never made it
     while True:
+        await BIO_CHANGED.wait()
+        BIO_CHANGED.clear()
         try:
             await update_bio()
+        except errors.FloodWaitError as exc:
+            logger.warning("Bio updates are rate-limited for %ss", exc.seconds)
+            await asyncio.sleep(exc.seconds + 1)
+            BIO_CHANGED.set()
         except Exception:
             logger.exception("Bio update failed")
-        await asyncio.sleep(BIO_POLL_SECONDS)
+            await asyncio.sleep(60)
+            BIO_CHANGED.set()
 
 
 def format_duration(seconds: float) -> str:
@@ -2171,6 +2265,8 @@ async def chat_reply(event, *, chat_id: int, text: str, message_kind: str, sende
     sender_id = event.sender_id
     # In groups each line is labelled with the speaker so Toby can tell people apart.
     user_content = text if event.is_private else f"[{sender_name}] {text}"
+    last = state.history[-1] if state.history else None
+    user_content = await reply_context(event, last["content"] if last and last["role"] == "assistant" else None) + user_content
 
     async with state.lock:
         if is_rate_limited(chat_id, state):
